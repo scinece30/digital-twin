@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run the synthetic case and check key security properties against Docker."""
 import io
+import json
 import os
 import subprocess
 import tarfile
@@ -29,6 +30,10 @@ def assert_removed(fetch):
     raise AssertionError("Docker still has a supposedly removed resource")
 
 
+def artifact_report():
+    return {item["id"]: item for item in json.loads(twin("artifacts"))["artifacts"]}
+
+
 def demo(run):
     env, request = run.open(install=True)
     analysis = env.get("analysis")
@@ -36,10 +41,19 @@ def demo(run):
     assert rc == 0 and output.strip() == b"['lo']"
     assert analysis.exec_run(["curl", "--noproxy", "*", "--max-time", "2", "http://192.0.2.1/"]).exit_code != 0
 
+    workload = ROOT / "due/analysis/summarize.py"
+    twin("approve-plan", request, str(workload), "--filename", "summary.csv", "--classification", "person")
     gid = run.grant(env, request)
     analysis = env.get("analysis")
-    summary = (ROOT / "due/analysis/summarize.py").read_text()
-    assert analysis.exec_run(["python", "-c", summary]).exit_code == 0
+    run.wait_checkpoint()
+    initial = artifact_report()
+    workspace_ids = {
+        row["id"] for row in initial.values() if row["kind"] == "workspace_record" and row["grant_id"] == gid
+    }
+    assert len(workspace_ids) == len(run.record_ids)
+    assert {initial[wid]["parents"][0] for wid in workspace_ids} == set(run.record_ids)
+    assert all(initial[wid]["status"] == "READABLE" for wid in workspace_ids)
+    due("run", str(workload))
     manifest = run.exports(env)[0]
     export = Path(env.state["export"]) / f"{manifest['export_id']}-{manifest['filename']}"
     assert not export.exists()
@@ -88,6 +102,22 @@ def demo(run):
             else:
                 raise AssertionError("Shredded host envelope still decrypts")
     run.wait_checkpoint()
+    final = artifact_report()
+    eid = manifest["export_id"]
+    assert final[target["record_id"]]["status"] == "UNREADABLE"
+    assert all(final[wid]["status"] == "UNREADABLE" for wid in workspace_ids)
+    assert final[eid]["disclosure"] == "recorded" and final[eid]["status"] == "UNVERIFIABLE"
+    snapshot = final[final[eid]["parents"][0]]
+    assert snapshot["status"] == "UNREADABLE" and set(snapshot["parents"]) == workspace_ids
+    audit = final[eid]["disclosure_evidence"]
+    assert [item["event"] for item in audit] == [
+        "PLAN_APPROVED", "KEY_RELEASE", "WORKLOAD_FINISHED", "EXPORT_REQ",
+        "EXPORT_APPROVED", "EXPORT_AUTHORIZED", "EXPORT_RELEASED",
+    ]
+    assert [item["sequence"] for item in audit] == sorted({item["sequence"] for item in audit})
+    assert export.exists()
+    print(f"Lineage verified across {len(workspace_ids)} workspace copies, one result snapshot, and one export.")
+    print("The witnessed receipt covers the workspace and snapshot. The export remains a recorded disclosure.")
     twin("verify-log", capture=False)
     twin("status", capture=False)
     log = run.service_container(env, "log")
@@ -107,7 +137,11 @@ with sqlite3.connect("/db/log.db") as db:
     else:
         raise AssertionError("Tampered log passed patient verification")
     Environment.wait(lambda: run.api.call("witness", "GET", "/status")["alarm"])
-    print("Demo verified ciphertext storage, network isolation, approved export, witnessed deletion and tamper detection.")
+    after_tamper = artifact_report()
+    assert set(final) == set(after_tamper)
+    assert all(row["status"] == "UNVERIFIABLE" for row in after_tamper.values())
+    assert after_tamper[eid]["disclosure"] == "recorded"
+    print("Demo verified artifact lineage, prior plan and output approval, scoped erasure, and evidence invalidation.")
 
 
 if __name__ == "__main__":

@@ -10,7 +10,8 @@ from fastapi.testclient import TestClient
 from due.core import gate as gate_module
 from due.core.app import Session
 from due.core.gate import Gate
-from patient_client.grants import decide_export, grant
+from patient_client.artifacts import assess_artifacts
+from patient_client.grants import approve_plan, decide_export, grant
 from patient_client.ingest import ingest, shred
 from patient_client.keystore import Keystore
 from patient_client.status import copy_status
@@ -20,7 +21,7 @@ from services.relay.app import create_app as relay_app
 from services.witness.app import create_app as witness_app
 from twincore.client import API
 from twincore.crypto import canonical_json, digest, unb64, unwrap_key
-from twincore.models import AccessRequest, DeleteRequest, Policy
+from twincore.models import AccessRequest, Approval, DeleteRequest, Policy
 
 
 @pytest.fixture
@@ -82,27 +83,60 @@ def test_grant_gate_and_witnessed_cleanup(system, tmp_path, monkeypatch):
     gate = Gate(api, outbox, export)
     session = Session(api, request, image, digest(b"packages"), store.identity.public_key(), work=work, gate=gate)
     session.tick()
+    workload = digest(b"approved script")
+    approve_plan(store, api, request.request_id, workload, "result.csv", "person", 1024)
     gid = grant(store, api, request.request_id)
     session.tick()
     assert session.state == "ACTIVE"
     assert (work / "data" / f"{rid}.json").read_bytes() == canonical_json(record)
     with pytest.raises(ValueError, match="lacks a witnessed deletion receipt"):
         shred(store, api, rid)
+    with pytest.raises(ValueError, match="before granting"):
+        approve_plan(store, api, request.request_id, workload, "other.csv", "person", 1024)
+    with pytest.raises(ValueError, match="does not match"):
+        session.start_workload(digest(b"unapproved script"))
+    session.start_workload(workload)
+    assert not session.status()["exports"]
+    session.finish_workload(workload)
 
     result = outbox / "result.csv"
     for decision, contents in (("refuse", b"first snapshot"), ("approve", b"approved snapshot")):
         result.write_bytes(contents)
         manifest = {
-            "export_id": token_hex(32), "filename": result.name, "class": "person",
+            "export_id": token_hex(32), "filename": result.name,
+            "class": "raw" if decision == "refuse" else "person",
             "n_persons": 1, "sha256": digest(contents),
         }
         result.with_name(result.name + ".manifest.json").write_bytes(canonical_json(manifest))
         session.tick()
         pending = session.status()["exports"][0]
         assert not any(export.iterdir())
+        if decision == "refuse":
+            with pytest.raises(ValueError, match="does not match the prior export plan"):
+                decide_export(store, api, pending["export_id"], "approve")
+        if decision == "approve":
+            unlogged = Approval(
+                export_id=pending["export_id"], sha256=pending["sha256"], decision="approve",
+            ).signed(store.identity)
+            gate.decide(session, unlogged)
+            assert not any(export.iterdir())
         decide_export(store, api, pending["export_id"], decision)
         if decision == "approve":
             result.write_bytes(b"modified after approval")
+            append = api.event
+
+            def unavailable_delivery_log(key, kind, subjects, payload=None):
+                if kind == "EXPORT_RELEASED":
+                    raise RuntimeError("delivery log unavailable")
+                return append(key, kind, subjects, payload)
+
+            with monkeypatch.context() as interrupted:
+                interrupted.setattr(api, "event", unavailable_delivery_log)
+                with pytest.raises(RuntimeError, match="delivery log unavailable"):
+                    session.tick()
+            witness.poll()
+            report = {row["id"]: row for row in assess_artifacts(store, api)["artifacts"]}
+            assert report[pending["export_id"]]["disclosure"] == "possible"
         session.tick()
         if decision == "refuse":
             assert pending["export_id"] in gate.refused
@@ -122,3 +156,14 @@ def test_grant_gate_and_witnessed_cleanup(system, tmp_path, monkeypatch):
     rows = copy_status(store, api)
     assert (gid, "ATTESTED_ERASED", "signed, witnessed deletion receipt") in rows
     assert any(row[1] == "EXPOSED" for row in rows)
+    report = {row["id"]: row for row in assess_artifacts(store, api)["artifacts"]}
+    release = report[pending["export_id"]]
+    snapshot = report[release["parents"][0]]
+    workspace, = snapshot["parents"]
+    assert report[workspace]["parents"] == [rid]
+    assert snapshot["status"] == report[workspace]["status"] == "UNREADABLE"
+    assert release["status"] == "UNVERIFIABLE" and release["disclosure"] == "recorded"
+    assert [item["event"] for item in release["disclosure_evidence"]] == [
+        "PLAN_APPROVED", "KEY_RELEASE", "WORKLOAD_FINISHED", "EXPORT_REQ",
+        "EXPORT_APPROVED", "EXPORT_AUTHORIZED", "EXPORT_RELEASED",
+    ]

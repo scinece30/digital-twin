@@ -12,7 +12,7 @@ import httpx
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 
 from due.core.gate import Gate
 from twincore.client import API
@@ -32,6 +32,8 @@ class Session:
         self.work = work
         self.ik, self.epk = Ed25519PrivateKey.generate(), X25519PrivateKey.generate()
         self.lease = self.gk = self.reason = self.receipt = None
+        self.plan = None
+        self.workload_state = "pending"
         self.state, self.heartbeat = "LOCKED", 0
         self.gate = gate or Gate(api)
         self.published = self.logged_receipt = False
@@ -85,15 +87,16 @@ class Session:
         with self.lock:
             self.shred("LEASE_EXPIRED")
 
-    def commitment_exists(self, kind, subjects, payload):
+    def commitment(self, kind, subjects, payload, entries=None):
         actor = key_id(self.person)
         expected = digest(canonical_json(payload))
-        entries = self.api.call("log", "GET", "/entries")
-        return any(
-            entry.type == kind and entry.subject == subjects and entry.payload_hash == expected
+        if entries is None:
+            entries = self.api.call("log", "GET", "/entries")
+        return next((
+            entry.seq for entry in map(LogEntry.model_validate, entries)
+            if entry.type == kind and entry.subject == subjects and entry.payload_hash == expected
             and entry.actor == actor and entry.valid(self.person)
-            for entry in map(LogEntry.model_validate, entries)
-        )
+        ), None)
 
     def activate(self, message):
         lease = message.lease
@@ -101,11 +104,28 @@ class Session:
             message.instance_id != self.instance or lease.grant_id != message.grant_id
             or message.grant_id != self.request.request_id or not self.lease_valid(lease)
             or not message.wrapped_dks
-            or not self.commitment_exists("KEY_RELEASE", [message.grant_id, self.instance], message.wire())
         ):
             return
+        subjects = [message.grant_id, self.instance]
+        entries = self.api.call("log", "GET", "/entries")
+        release = self.commitment("KEY_RELEASE", subjects, message.wire(), entries)
+        if release is None:
+            return
+        plan = message.export_plan
+        if plan:
+            approved = self.commitment("PLAN_APPROVED", subjects, plan.wire(), entries)
+            if (
+                approved is None or approved >= release or not plan.valid(self.person)
+                or plan.grant_id != message.grant_id or plan.instance_id != self.instance
+                or plan.recipient_id != self.request.data_user_id
+                or plan.request_sha256 != digest(canonical_json(self.request.wire()))
+                or plan.record_ids != sorted(message.wrapped_dks)
+                or self.request.record_scope and plan.record_ids != sorted(set(self.request.record_scope))
+            ):
+                return
         if not self.set_lease(lease):
             return
+        self.plan = plan
         try:
             self.gk = open_sealed(self.epk, unb64(message.sealed_gk))
             self.epk = None
@@ -123,6 +143,7 @@ class Session:
                 clear = aead_decrypt(dk, unb64(envelope.nonce), unb64(envelope.ciphertext), envelope.associated_data())
                 (data / f"{rid}.json").write_bytes(clear)
                 del dk, clear
+            self.api.event(self.ik, "WORKSPACE_READY", subjects, sorted(message.wrapped_dks))
             self.state = "ACTIVE"
         except (httpx.HTTPError, OSError, ValueError, InvalidTag):
             self.shred("SHUTDOWN")
@@ -201,7 +222,25 @@ class Session:
                 if monotonic() >= self.heartbeat:
                     self.api.event(self.ik, "HEARTBEAT", [self.lease.grant_id, self.instance])
                     self.heartbeat = monotonic() + 30
-                self.gate.poll(self)
+                if self.plan is None or self.workload_state == "finished":
+                    self.gate.poll(self)
+
+    def start_workload(self, workload_sha256):
+        if (
+            self.state != "ACTIVE" or self.lease.not_after <= now() or self.plan is None
+            or self.plan.workload_sha256 != workload_sha256 or self.workload_state != "pending"
+        ):
+            raise ValueError("Workload does not match an active, unused export plan")
+        self.workload_state = "running"
+
+    def finish_workload(self, workload_sha256):
+        if (
+            self.state != "ACTIVE" or self.lease.not_after <= now() or self.plan is None
+            or self.plan.workload_sha256 != workload_sha256 or self.workload_state != "running"
+        ):
+            raise ValueError("Workload completion does not match the running plan")
+        self.api.event(self.ik, "WORKLOAD_FINISHED", [self.plan.grant_id, self.instance, workload_sha256])
+        self.workload_state = "finished"
 
     def status(self):
         return {
@@ -209,6 +248,7 @@ class Session:
             "exports": [manifest.wire() for manifest, _ in self.gate.pending.values()],
             "refused": [manifest.wire() for manifest in self.gate.refused.values()],
             "published": self.published,
+            "workload": self.workload_state if self.plan else None,
         }
 
 
@@ -260,6 +300,20 @@ def create_app():
     def refused(export_id: str):
         with session.lock:
             session.gate.acknowledge_refusal(export_id)
+            return session.status()
+
+    @app.post("/control/workload/{workload_sha256}/{stage}")
+    def workload(workload_sha256: str, stage: str):
+        with session.lock:
+            try:
+                if stage == "start":
+                    session.start_workload(workload_sha256)
+                elif stage == "finish":
+                    session.finish_workload(workload_sha256)
+                else:
+                    raise ValueError("Unknown workload stage")
+            except ValueError as error:
+                raise HTTPException(409, str(error)) from error
             return session.status()
 
     return app

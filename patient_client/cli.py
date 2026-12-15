@@ -9,13 +9,14 @@ import httpx
 import typer
 from cryptography.exceptions import InvalidTag
 
-from patient_client.grants import decide_export, grant as grant_request
+from patient_client.artifacts import assess_artifacts
+from patient_client.grants import approve_plan as approve_export_plan, decide_export, grant as grant_request
 from patient_client.ingest import ingest as ingest_records, observation_records, shred as shred_record
 from patient_client.keystore import Keystore, atomic_write
 from patient_client.status import copy_status
 from patient_client.verify import receipts, verified_log
 from twincore.client import API
-from twincore.crypto import canonical_json
+from twincore.crypto import canonical_json, digest
 from twincore.models import AccessRequest, DeleteRequest, ExportManifest, Lease, Policy, now
 
 app = typer.Typer(no_args_is_help=True)
@@ -67,6 +68,20 @@ def requests():
             elif item["kind"] == "export":
                 manifest = ExportManifest.model_validate(item["body"]["manifest"])
                 typer.echo(f"export {manifest.model_dump_json(by_alias=True)}")
+
+
+@app.command()
+def approve_plan(
+    request_id: str, workload: Path, filename: str = typer.Option(...),
+    classification: str = typer.Option(...), max_bytes: int = typer.Option(4 * 1024 * 1024),
+):
+    """Approve one output for this script and request before releasing input keys."""
+    with client() as (store, api):
+        source = workload.read_bytes()
+        if not source or len(source) > 48 * 1024:
+            raise ValueError("Supply a Python script of at most 48 KiB")
+        plan = approve_export_plan(store, api, request_id, digest(source), filename, classification, max_bytes)
+        typer.echo(plan.model_dump_json(exclude={"sig"}))
 
 
 @app.command()
@@ -134,6 +149,13 @@ def shred(record: str = typer.Option(...)):
     with client(allow_pending=True) as (store, api):
         shred_record(store, api, record)
         typer.echo(record)
+
+
+@app.command()
+def artifacts():
+    """Report known artifact lineage, readability, and disclosure evidence as JSON."""
+    with client(allow_pending=True) as (store, api):
+        typer.echo(canonical_json(assess_artifacts(store, api)).decode())
 
 
 @app.command()

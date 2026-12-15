@@ -3,10 +3,10 @@
 import os
 import stat
 from pathlib import Path
-from secrets import token_hex
+from tempfile import NamedTemporaryFile
 from time import monotonic
 
-from twincore.crypto import digest
+from twincore.crypto import canonical_json, digest
 from twincore.models import Approval, ExportManifest, now
 from twincore.policy import aggregate_eligible
 
@@ -33,6 +33,8 @@ class Gate:
         self.refused = {}
         self.seen = set()
         self.first_seen = {}
+        self.authorized = None
+        self.released = False
 
     def poll(self, session):
         for file in self.outbox.iterdir():
@@ -50,7 +52,11 @@ class Gate:
             fingerprint = file.name, sha256
             if fingerprint in self.seen or len(self.pending) >= 16:
                 continue
-            data = {"export_id": token_hex(32), "filename": file.name, "class": "raw", "n_persons": 0, "sha256": sha256}
+            data = {
+                "export_id": digest(canonical_json([session.instance, file.name, sha256])),
+                "filename": file.name, "class": "raw",
+                "n_persons": 0, "sha256": sha256, "size_bytes": len(content),
+            }
             try:
                 proposed = ExportManifest.model_validate_json(snapshot(manifest_file))
                 if proposed.filename == file.name and proposed.sha256 == sha256:
@@ -74,14 +80,43 @@ class Gate:
             return
         gid, eid = session.lease.grant_id, manifest.export_id
         if approval.decision == "approve":
+            plan = session.plan
+            if (
+                plan is None or session.workload_state != "finished" or self.released
+                or self.authorized not in (None, eid)
+                or manifest.filename != plan.filename or manifest.class_ != plan.classification
+                or len(content) > plan.max_bytes
+                or not session.commitment("EXPORT_APPROVED", [gid, eid, manifest.sha256], approval.wire())
+            ):
+                return
             target = self.export / f"{eid}-{manifest.filename}"
-            # Log before crossing the boundary. A crash can conservatively overreport exposure.
-            self.api.event(session.ik, "EXPORT_RELEASED", [gid, eid, manifest.sha256], manifest.wire())
+            if self.authorized is None:
+                self.api.event(
+                    session.ik, "EXPORT_AUTHORIZED",
+                    [gid, eid, manifest.sha256, digest(canonical_json(plan.wire()))], manifest.wire(),
+                )
+                self.authorized = eid
             if session.lease.not_after <= now():
                 return
-            with target.open("xb") as stream:
-                stream.write(content)
-            self.api.send("person", "released", {"instance_id": session.instance, "manifest": manifest.wire()})
+            if not target.exists():
+                temporary = None
+                try:
+                    with NamedTemporaryFile(dir=self.export, prefix=f".{eid}-", delete=False) as stream:
+                        temporary = Path(stream.name)
+                        stream.write(content)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    if session.lease.not_after <= now():
+                        return
+                    temporary.chmod(0o644)
+                    os.replace(temporary, target)
+                finally:
+                    if temporary:
+                        temporary.unlink(missing_ok=True)
+            elif snapshot(target) != content:
+                raise ValueError("Existing export does not match the approved snapshot")
+            self.api.event(session.ik, "EXPORT_RELEASED", [gid, eid, manifest.sha256], manifest.wire())
+            self.released = True
         else:
             self.api.event(session.ik, "REFUSED_EGRESS", [gid, eid], approval.wire())
             self.refused[eid] = manifest

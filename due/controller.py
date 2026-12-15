@@ -17,7 +17,7 @@ from docker.types import Mount, Ulimit
 
 from patient_client.keystore import atomic_write
 from twincore.client import API
-from twincore.crypto import digest, unb64
+from twincore.crypto import b64, digest, unb64
 from twincore.logchain import key_id, public_key
 from twincore.models import AccessRequest
 
@@ -29,6 +29,16 @@ CONTROL_SCRIPT = (
     "request=urllib.request.Request('http://127.0.0.1:8090'+path,method=method); "
     "print(urllib.request.urlopen(request,timeout=12).read().decode())"
 )
+RUN_WORKLOAD = """
+import base64
+import sys
+from pathlib import Path
+
+if any(Path("/outbox").iterdir()):
+    raise SystemExit(2)
+source = base64.b64decode(sys.argv[1], validate=True)
+exec(compile(source, "approved_workload.py", "exec"), {"__name__": "__main__"})
+"""
 REMOVE_REFUSED = """
 import hashlib
 import sys
@@ -320,6 +330,33 @@ def lock(
         value = resolve_person(person)
         typer.echo(env.seal(value, purpose, record or [], duration_days).model_dump_json())
     except (DockerException, RuntimeError, OSError, ValueError, httpx.HTTPError) as error:
+        command_error(error)
+
+
+@app.command()
+def run(workload: Path, instance: str | None = None):
+    """Run the Python script approved by the patient without returning its output."""
+    try:
+        env = Environment(read_state(instance))
+        source = workload.read_bytes()
+        if not source or len(source) > 48 * 1024:
+            raise ValueError("Supply a Python script of at most 48 KiB")
+        route = f"/control/workload/{digest(source)}"
+        env.control(f"{route}/start", "POST")
+        engine = env.docker.api
+        execution = engine.exec_create(
+            env.get("analysis").id, ["python", "-c", RUN_WORKLOAD, b64(source)], stdout=False, stderr=False,
+        )["Id"]
+        engine.exec_start(execution, detach=True)
+        result = engine.exec_inspect(execution)
+        while result["Running"] or result["ExitCode"] is None:
+            sleep(0.25)
+            result = engine.exec_inspect(execution)
+        if result["ExitCode"] != 0:
+            raise ValueError("Approved workload failed. Close the instance and start a fresh run.")
+        env.control(f"{route}/finish", "POST")
+        typer.echo("Approved workload completed. Check twin requests for the export.")
+    except (DockerException, RuntimeError, OSError, ValueError) as error:
         command_error(error)
 
 

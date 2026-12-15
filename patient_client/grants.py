@@ -9,7 +9,9 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
 from patient_client.verify import verified_log
 from twincore.crypto import b64, canonical_json, digest, seal_to, unb64, unwrap_key, wrap_key
 from twincore.logchain import key_id, public_key
-from twincore.models import AccessRequest, Approval, Envelope, ExportManifest, GrantMessage, Lease, LockStatement, now
+from twincore.models import (
+    AccessRequest, Approval, Envelope, ExportManifest, ExportPlan, GrantMessage, Lease, LockStatement, now,
+)
 from twincore.policy import check_request
 
 
@@ -23,6 +25,50 @@ def send_lease(store, gid, instance, deadline, lease_window=None):
     ).signed(store.identity)
 
 
+def access_request(store, request_id, mail):
+    request = next((AccessRequest.model_validate(item["body"]) for item in mail
+                    if item["kind"] in ("access", "replica") and item["body"]["request_id"] == request_id), None)
+    if request is None:
+        raise ValueError("Unknown request")
+    check_request(request, store.policy)
+    return request
+
+
+def record_scope(store, request):
+    scope = sorted(set(request.record_scope or [
+        rid for rid, entry in store.clear["records"].items() if not entry["shredded"]
+    ]))
+    if not scope or any(
+        rid not in store.clear["records"] or store.clear["records"][rid]["shredded"] for rid in scope
+    ):
+        raise ValueError("Grant scope must contain available records")
+    return scope
+
+
+def approve_plan(store, api, request_id, workload_sha256, filename, classification, max_bytes):
+    if request_id in store.clear["grants"]:
+        raise ValueError("Approve the plan before granting access to this instance")
+    request = access_request(store, request_id, api.mail("person"))
+    plan = ExportPlan(
+        grant_id=request_id, instance_id=request.instance_id, recipient_id=request.data_user_id,
+        record_ids=record_scope(store, request), workload_sha256=workload_sha256, filename=filename,
+        classification=classification, max_bytes=max_bytes, request_sha256=digest(canonical_json(request.wire())),
+    ).signed(store.identity)
+    plans = store.clear.setdefault("export_plans", {})
+    if request_id in plans and plans[request_id] != plan.wire():
+        raise ValueError("This request already has a different approved plan. Open a new instance.")
+    entries, _ = verified_log(store, api)
+    plans[request_id] = plan.wire()
+    store.save()
+    if not any(
+        entry.type == "PLAN_APPROVED" and entry.actor == key_id(store.identity.public_key())
+        and entry.subject == [request_id, request.instance_id]
+        and entry.payload_hash == digest(canonical_json(plan.wire())) for entry in entries
+    ):
+        api.event(store.identity, "PLAN_APPROVED", [request_id, request.instance_id], plan.wire())
+    return plan
+
+
 def grant(store, api, request_id, lease_window=None):
     existing = store.clear["grants"].get(request_id)
     if existing and not existing.get("unsent"):
@@ -31,11 +77,7 @@ def grant(store, api, request_id, lease_window=None):
         message = GrantMessage.model_validate(existing["unsent"])
         return finish_grant(store, api, request_id, existing, message)
     mail = api.mail("person")
-    request = next((AccessRequest.model_validate(item["body"]) for item in mail
-                    if item["kind"] in ("access", "replica") and item["body"]["request_id"] == request_id), None)
-    if request is None:
-        raise ValueError("Unknown request")
-    check_request(request, store.policy)
+    request = access_request(store, request_id, mail)
     lock = next((LockStatement.model_validate(item["body"]) for item in mail
                  if item["kind"] == "lock" and item["body"]["instance_id"] == request.instance_id), None)
     if lock is None or not lock.valid(public_key(lock.ik_pub)):
@@ -51,9 +93,20 @@ def grant(store, api, request_id, lease_window=None):
         raise ValueError("Lock statement has no matching log entry")
     if any(value["lock"]["instance_id"] == request.instance_id for value in store.clear["grants"].values()):
         raise ValueError("Instance already has a grant")
-    scope = request.record_scope or [rid for rid, entry in store.clear["records"].items() if not entry["shredded"]]
-    if not scope:
-        raise ValueError("Grant scope is empty")
+    saved_plan = store.clear.get("export_plans", {}).get(request_id)
+    plan = ExportPlan.model_validate(saved_plan) if saved_plan else None
+    scope = plan.record_ids if plan else record_scope(store, request)
+    if plan and (
+        plan.instance_id != request.instance_id or plan.recipient_id != request.data_user_id
+        or plan.request_sha256 != digest(canonical_json(request.wire()))
+        or not plan.valid(store.identity.public_key())
+        or not any(
+            e.type == "PLAN_APPROVED" and e.actor == key_id(store.identity.public_key())
+            and e.subject == [request_id, request.instance_id]
+            and e.payload_hash == digest(canonical_json(plan.wire())) for e in entries
+        )
+    ):
+        raise ValueError("Grant does not match the logged export plan")
     gk = os.urandom(32)
     wrapped = {}
     for rid in scope:
@@ -66,12 +119,14 @@ def grant(store, api, request_id, lease_window=None):
     message = GrantMessage(
         grant_id=request_id, instance_id=request.instance_id,
         sealed_gk=b64(seal_to(X25519PublicKey.from_public_bytes(unb64(lock.epk_pub)), gk)),
-        wrapped_dks=wrapped, lease=lease,
+        wrapped_dks=wrapped, lease=lease, export_plan=plan,
     )
     state = store.clear["grants"][request_id] = {
         "lock": lock.wire(), "lease": lease.wire(), "records": scope,
         "deadline": deadline.isoformat(), "unsent": message.wire(),
     }
+    if plan:
+        state["export_plan"] = plan.wire()
     store.save()
     return finish_grant(store, api, request_id, state, message)
 
@@ -92,15 +147,26 @@ def decide_export(store, api, export_id, decision):
             continue
         instance = item["body"]["instance_id"]
         manifest = ExportManifest.model_validate(item["body"]["manifest"])
-        if not any(
-            grant["lock"]["instance_id"] == instance
-            and any(entry.type == "EXPORT_REQ" and entry.actor == key_id(public_key(grant["lock"]["ik_pub"]))
-                    and entry.subject == [grant["lease"]["grant_id"], export_id]
-                    and entry.payload_hash == digest(canonical_json(manifest.wire())) for entry in entries)
-            for grant in store.clear["grants"].values()
+        state = next((grant for grant in store.clear["grants"].values()
+                      if grant["lock"]["instance_id"] == instance), None)
+        if state is None or not any(
+            entry.type == "EXPORT_REQ" and entry.actor == key_id(public_key(state["lock"]["ik_pub"]))
+            and entry.subject == [state["lease"]["grant_id"], export_id]
+            and entry.payload_hash == digest(canonical_json(manifest.wire())) for entry in entries
         ):
             raise ValueError("Export request is absent from the instance log")
         approval = Approval(export_id=export_id, sha256=manifest.sha256, decision=decision).signed(store.identity)
+        if decision == "approve":
+            saved_plan = state.get("export_plan")
+            if not saved_plan:
+                raise ValueError("This grant has no prior export plan")
+            plan = ExportPlan.model_validate(saved_plan)
+            if (
+                manifest.filename != plan.filename or manifest.class_ != plan.classification
+                or manifest.size_bytes is None or manifest.size_bytes > plan.max_bytes
+            ):
+                raise ValueError("Output does not match the prior export plan")
+            api.event(store.identity, "EXPORT_APPROVED", [plan.grant_id, export_id, manifest.sha256], approval.wire())
         api.send(f"due-{instance}", "approval", approval.wire())
         return manifest
     raise ValueError("Unknown export")

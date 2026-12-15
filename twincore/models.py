@@ -13,7 +13,8 @@ Reason = Literal["REQUEST", "LEASE_EXPIRED", "SHUTDOWN"]
 Event = Literal[
     "INGEST", "COPY", "GRANT", "LOCK", "KEY_RELEASE", "HEARTBEAT", "EXPORT_REQ",
     "EXPORT_RELEASED", "REPLICA", "DELETE_REQ", "DELETE_RECEIPT", "SHRED", "LEASE",
-    "REFUSED_EGRESS",
+    "REFUSED_EGRESS", "PLAN_APPROVED", "WORKSPACE_READY", "WORKLOAD_FINISHED",
+    "EXPORT_APPROVED", "EXPORT_AUTHORIZED",
 ]
 
 
@@ -113,12 +114,28 @@ class Lease(Signed):
     not_after: AwareDatetime
 
 
+class ExportPlan(Signed):
+    grant_id: Hash
+    instance_id: Hash
+    recipient_id: Hash
+    record_ids: list[Hash] = Field(min_length=1)
+    request_sha256: Hash
+    workload_sha256: Hash
+    filename: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
+    classification: ExportClass
+    max_bytes: int = Field(default=4 * 1024 * 1024, gt=0, le=4 * 1024 * 1024)
+
+
 class GrantMessage(Message):
     grant_id: Hash
     instance_id: Hash
     sealed_gk: str
     wrapped_dks: dict[Hash, str]
     lease: Lease
+    export_plan: ExportPlan | None = None
+
+    def wire(self):
+        return self.model_dump(mode="json", exclude_none=True)
 
 
 class ExportManifest(Message):
@@ -127,9 +144,10 @@ class ExportManifest(Message):
     class_: ExportClass = Field(alias="class")
     n_persons: int = Field(ge=0)
     sha256: Hash
+    size_bytes: int | None = Field(default=None, ge=0)
 
     def wire(self):
-        return self.model_dump(mode="json", by_alias=True)
+        return self.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
 class Approval(Signed):

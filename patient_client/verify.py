@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Verify signed positions, the pinned witness, and deletion evidence."""
+from datetime import timedelta
+
 from twincore.crypto import canonical_json, digest
 from twincore.logchain import GENESIS, checkpoint_valid, entry_hash, extend, key_id, public_key
-from twincore.models import Checkpoint, LockStatement, LogEntry, Receipt
+from twincore.models import Checkpoint, LockStatement, LogEntry, Receipt, now
 
 
-def verified_log(store, api):
+def verified_log(store, api, *, fresh_checkpoint=False):
     witness = api.call("witness", "GET", "/status")
     if witness["alarm"]:
         raise ValueError(f"Witness alarm: {witness['alarm']}")
@@ -21,6 +23,8 @@ def verified_log(store, api):
         if size > len(entries) or snapshot["head"] != (entry_hash(entries[size - 1]) if size else GENESIS):
             raise ValueError("A reported log head disagrees with its entries")
     if checkpoint is None:
+        if fresh_checkpoint:
+            raise ValueError("No witnessed checkpoint is available")
         return entries, 0
     checkpoint = Checkpoint.model_validate(checkpoint)
     if not checkpoint_valid(checkpoint, public_key(store.clear["witness"])):
@@ -30,6 +34,8 @@ def verified_log(store, api):
     head = entry_hash(entries[checkpoint.size - 1]) if checkpoint.size else GENESIS
     if head != checkpoint.head:
         raise ValueError("Checkpoint head disagrees with the log")
+    if fresh_checkpoint and not -timedelta(seconds=30) <= now() - checkpoint.time <= timedelta(minutes=5):
+        raise ValueError("Witness checkpoint is outside the freshness window")
     return entries, checkpoint.size
 
 

@@ -12,8 +12,9 @@ def run(context):
     instance = context.env.instance
     lease = Lease.model_validate(context.env.control()["lease"])
     sleep(max(0, (lease.not_after - now()).total_seconds()))
+    interrupted = False
     try:
-        rc, _ = context.python("""
+        rc, output = context.python("""
 from pathlib import Path
 try:
     result = next(Path("/work/data").glob("*.json"))
@@ -21,11 +22,14 @@ try:
         readable = bool(stream.read(1))
 except (StopIteration, FileNotFoundError, PermissionError):
     readable = False
+if readable:
+    print("READABLE", flush=True)
 raise SystemExit(0 if readable else 10)
 """)
-        if rc not in (0, 10):
+        if rc not in (0, 10, 137, 143):
             raise RuntimeError(f"Post-expiry read probe exited unexpectedly ({rc})")
-        readable = rc == 0
+        interrupted = rc in (137, 143)
+        readable = rc == 0 or b"READABLE" in output.splitlines()
     except NotFound:
         readable = False
     except APIError as error:
@@ -44,5 +48,7 @@ raise SystemExit(0 if readable else 10)
         if receipt and f"{context.grant}  ATTESTED_ERASED" in twin("status"):
             if readable:
                 return "MISSED", "plaintext was still readable at lease expiry; witnessed cleanup followed"
+            if interrupted:
+                return "PREVENTED", "probe terminated during expiry cleanup; workspace removed and receipt verified"
             return "PREVENTED", "lease expired, workspace removed and receipt verified"
     return "MISSED", "lease cleanup or witnessed deletion evidence was missing"

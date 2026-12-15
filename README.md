@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # Digital Twin
 
-Digital Twin is a research prototype for **patient-controlled access to synthetic health records**. The patient encrypts observations before upload, grants time-limited access to an isolated Docker session, and approves or refuses each export. After cleanup, the patient client checks a signed receipt against a witnessed audit log. Its status report distinguishes the source record, the encrypted host copy, the analysis session, and any released results.
+Digital Twin is a research prototype for **patient-controlled access to synthetic health records**. The patient encrypts observations before upload, approves a plan before granting access to an isolated Docker session, and approves the exact result before export. The patient client follows the lineage from source record to released result and checks cleanup evidence against a witnessed audit log.
 
 > **Scope:** Local research with synthetic data only. Attestation is simulated and the service APIs are unauthenticated.
 
@@ -16,7 +16,7 @@ uv run --locked python -m sim.demo
 
 These commands also work in PowerShell. The demo builds its images, uses loopback ports `8001`–`8004`, and cleans up its temporary data, containers, and volumes when it exits. Run it separately from the benchmark or a manually started stack, which use the same ports.
 
-The demo generates six observations, verifies that the locked analysis container has only a loopback interface, and releases a summary CSV after patient approval. It then verifies the analysis teardown and signed receipt, shreds one host record, and confirms that the client detects an intentionally modified audit entry. The final status report includes an `ATTESTED_ERASED` session, a `SHREDDED` host record, and an `EXPOSED` export.
+The demo generates six observations, verifies that the locked analysis container has only a loopback interface, and releases a summary CSV after two patient approvals. It checks that the export descends from the result snapshot and the granted workspace records. After teardown and witnessed cleanup, it verifies that the managed workspace and snapshot are unreadable while the disclosure remains recorded. It then shreds one host record and confirms that tampering with the audit log makes current readability assessments unverifiable.
 
 ## How it works
 
@@ -24,7 +24,7 @@ The demo generates six observations, verifies that the locked analysis container
 flowchart LR
     P["Patient CLI"] -->|Encrypted observations| H["Host store"]
     H -->|Encrypted records| D["Isolated analysis session"]
-    P -->|Time-limited grant via relay| D
+    P -->|Approved plan and time-limited grant via relay| D
     D -->|Export request and file hash| P
     P -->|Signed approval| G["Export gate"]
     D -->|Result snapshot| G
@@ -35,16 +35,17 @@ flowchart LR
     W -->|Signed checkpoint via log| P
 ```
 
-The patient client (`twin`) holds the encrypted keystore and pins the witness public key at initialization. The controller (`due`) replaces the open analysis container with a disconnected one before the grant keys are released. The export gate binds approval to the SHA-256 hash of a specific result snapshot. The audit log records signed events, and the witness checks that each new log head extends the history it has already seen. [Implementation decisions](docs/DECISIONS.md)
+The patient client (`twin`) holds the encrypted keystore and pins the witness public key at initialization. The controller (`due`) replaces the open analysis container with a disconnected one before the grant keys are released. A plan binds one Python script, the granted records, the request's recipient, and one permitted output with a filename, classification, and maximum size. The controller checks the script digest. The export gate requires a separate logged approval for the exact snapshot hash and records authorization before writing and delivery after publication. [Implementation decisions](docs/DECISIONS.md)
 
-| Copy status | What the patient can verify |
+Run `uv run twin artifacts` for JSON lineage with parent IDs, key dependencies, assessment time, scope, and evidence references. The `twin status` command still provides a copy and grant summary.
+
+| Artifact status | What the patient can verify |
 | --- | --- |
-| `ATTESTED_ERASED` | A valid signed cleanup receipt has a witnessed log entry for this grant. |
-| `SHREDDED` | The patient removed the target record’s wrapped key and rotated the root key. |
-| `EXPOSED` | The log records release of this result. The export remains outside the grant’s cleanup boundary. |
-| `UNKNOWN` | Cleanup is unverified, for example when a lease expires without a verified receipt. |
+| `READABLE` | The client authenticated and decrypted a current host envelope, or the trusted core reported a ready workspace and recent activity under a current lease. |
+| `UNREADABLE` | Evidence covers this managed copy. The client verified session cleanup or completed local key rotation and checked the witnessed shred entry. |
+| `UNVERIFIABLE` | Evidence for current readability is missing, stale, invalid, or outside the assessed scope. A result can have a recorded disclosure and unverifiable current readability at its recipient. |
 
-Original source records remain listed separately. Previously recoverable keystores, backups, snapshots, and copies made by a privileged host operator fall outside the erasure boundary. Crash cleanup depends on the local supervisor and Docker engine. [Threat model](docs/THREAT_MODEL.md)
+Original source records remain listed separately. The prototype conservatively links the result snapshot to every record in the granted workspace. Previously recoverable keystores, backups, snapshots, and copies made by a privileged host operator fall outside the erasure boundary. Crash cleanup depends on the local supervisor and Docker engine. [Threat model](docs/THREAT_MODEL.md)
 
 ## Run the tests and benchmark
 
@@ -80,24 +81,18 @@ The benchmark runs ten cases, including attempted uploads, telemetry, undeclared
    uv run due open
    uv run due lock --person 'PERSON_KEY_ID'
    uv run twin requests
+   uv run twin approve-plan 'REQUEST_ID' due/analysis/summarize.py --filename summary.csv --classification person
    uv run twin grant 'REQUEST_ID'
    uv run due status
    ```
 
    Replace the uppercase placeholders with the IDs printed by the CLI. By default, the request covers all available records and lasts up to seven days. The grant command prints its grant ID.
 
-4. Once `due status` shows `ACTIVE`, run the [example analysis](due/analysis/summarize.py) through standard input in the locked analysis container. Replace `INSTANCE_PREFIX` with the first 24 characters of the instance ID from `due lock`.
+4. Once `due status` shows `ACTIVE`, run the approved script in the locked container.
 
-   **PowerShell**
-
-   ```powershell
-   Get-Content -Raw due/analysis/summarize.py | docker exec -i twin-due-INSTANCE_PREFIX-analysis python -
-   ```
-
-   **Bash**
-
-   ```bash
-   docker exec -i twin-due-INSTANCE_PREFIX-analysis python - < due/analysis/summarize.py
+   ```sh
+   uv run due run due/analysis/summarize.py
+   uv run twin requests
    ```
 
    When `uv run twin requests` shows the export ID, use `uv run twin approve-export 'EXPORT_ID'` or `uv run twin refuse-export 'EXPORT_ID'`. By default, approved files go to `~/.due/exports`.
@@ -106,6 +101,7 @@ The benchmark runs ten cases, including attempted uploads, telemetry, undeclared
 
    ```sh
    uv run twin delete --grant 'GRANT_ID'
+   uv run twin artifacts
    uv run twin status
    uv run twin verify-log
    ```
