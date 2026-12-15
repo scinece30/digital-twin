@@ -33,24 +33,26 @@ def due(*args, capture=True):
 
 
 class Scenario:
-    def __init__(self, path, project):
+    def __init__(self, path, project, records=None):
         self.path, self.project = path, project
         self.api = API()
         self.compose = ["docker", "compose", "-p", project, "-f", str(ROOT / "due/docker/compose.yml")]
-        self.records = generate(1, 6)
+        self.records = generate(1, 6) if records is None else records
         self.person = None
         self.record_ids = []
 
-    def start(self):
-        command([*self.compose, "up", "--build", "-d"])
-        command(["docker", "build", "-t", "twin-analysis:prototype", "-f", "due/docker/analysis.Dockerfile", "."])
+    def start(self, build=True):
+        command([*self.compose, "up", "--build" if build else "--no-build", "-d"])
+        if build:
+            command(["docker", "build", "-t", "twin-analysis:prototype", "-f", "due/docker/analysis.Dockerfile", "."])
         Environment.wait(lambda: self.api.call("witness", "GET", "/status"), 30)
         self.person = twin("init")
-        data = self.path / "synthetic.json"
-        data.write_bytes(canonical_json(self.records))
-        self.record_ids = twin("ingest", str(data), "--source", "synthetic generator").splitlines()
+        if self.records:
+            data = self.path / "synthetic.json"
+            data.write_bytes(canonical_json(self.records))
+            self.record_ids = twin("ingest", str(data), "--source", "synthetic generator").splitlines()
 
-    def open(self, install=False):
+    def open(self, install=False, records=()):
         env = Environment(read_state(due("open")))
         if install:
             result = env.get("analysis").exec_run([
@@ -59,7 +61,8 @@ class Scenario:
             ])
             if result.exit_code:
                 raise RuntimeError("OPEN package installation failed")
-        request = json.loads(due("lock", "--person", self.person))
+        scope = [argument for rid in records for argument in ("--record", rid)]
+        request = json.loads(due("lock", "--person", self.person, *scope))
         env.state = read_state(request["instance_id"])
         allowlist = Path(os.environ["TWIN_HOME"]) / "reference_measurements.json"
         allowlist.write_bytes(canonical_json([env.state["image"]]))
@@ -83,7 +86,7 @@ class Scenario:
 
 
 @contextmanager
-def scenario():
+def scenario(records=None, build=True):
     project = f"twin-demo-{token_hex(4)}"
     with TemporaryDirectory(prefix="health-twin-") as directory:
         path = Path(directory)
@@ -98,9 +101,9 @@ def scenario():
         }
         old = {key: os.environ.get(key) for key in settings}
         os.environ.update(settings)
-        run = Scenario(path, project)
+        run = Scenario(path, project, records)
         try:
-            run.start()
+            run.start(build)
             yield run
         finally:
             for file in (path / "due").glob("*.json"):

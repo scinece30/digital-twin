@@ -13,7 +13,7 @@ from due.core.gate import Gate
 from patient_client.artifacts import assess_artifacts
 from patient_client.grants import approve_plan, decide_export, grant
 from patient_client.ingest import ingest, shred
-from patient_client.keystore import Keystore
+from patient_client.keystore import Keystore, atomic_write
 from patient_client.status import copy_status
 from services.host.app import create_app as host_app
 from services.log.app import create_app as log_app
@@ -41,6 +41,27 @@ def system(tmp_path):
         store.save()
         api.register(store.identity.public_key(), "person")
         yield store, api, witness.state.witness
+
+
+def test_atomic_write_retries_a_transient_windows_sharing_conflict(tmp_path, monkeypatch):
+    original = Path.replace
+    attempts = 0
+
+    def replace_once_blocked(path, target):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            error = PermissionError("test sharing conflict")
+            error.winerror = 32
+            raise error
+        return original(path, target)
+
+    monkeypatch.setattr(Path, "replace", replace_once_blocked)
+    target = tmp_path / "synthetic-state"
+    target.write_bytes(b"old")
+    atomic_write(target, b"new")
+    assert target.read_bytes() == b"new"
+    assert attempts == 2 and list(tmp_path.iterdir()) == [target]
 
 
 def test_host_active_and_shred_invalidates_historical_envelope(system, tmp_path):

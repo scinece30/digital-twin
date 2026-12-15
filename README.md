@@ -58,6 +58,14 @@ If you have GNU Make, the equivalent targets are `make test`, `make demo`, and `
 
 The benchmark runs ten cases, including attempted uploads, telemetry, undeclared exports, lease expiry, and a core crash. The documented Docker Desktop rerun reported **6 prevented and 4 recorded**. An earlier run exposed a brief interval in which a new read could succeed after lease expiry. After adding a separate deadline timer, the same probe was blocked and the client verified the cleanup receipt. [Benchmark findings](docs/FINDINGS.md)
 
+To compare artifact status with actual recovery, run the separate forensic benchmark:
+
+```sh
+uv run --locked python -m bench.forensics.run --seed 2026 --report forensic-report.json
+```
+
+The oracle matches captured synthetic plaintext and attempts authenticated recovery from ciphertext before its results are compared with the app's claims. The full suite includes a retained-key fault, and a detected false-unreadable claim returns exit status `1`. Use `--controls-only` to validate the oracle without Docker. [Forensic benchmark protocol](docs/FORENSIC_BENCHMARK.md)
+
 ## Operate the prototype manually
 
 1. Set `TWIN_WITNESS_PASSPHRASE` in your shell before starting the stack. Use the same value on future starts to reopen the witness’s encrypted signing key.
@@ -123,4 +131,4 @@ The benchmark runs ten cases, including attempted uploads, telemetry, undeclared
 
 ## Licences and AI use
 
-Code is licensed under [Apache 2.0](LICENSES/Apache-2.0.txt). Documentation is licensed under [CC BY 4.0](LICENSES/CC-BY-4.0.txt). OpenAI Codex implemented the prototype, wrote its tests and documentation, and verified it using local Python and Docker tools.
+Code is licensed under [Apache 2.0](LICENSES/Apache-2.0.txt). The [forensic benchmark protocol](docs/FORENSIC_BENCHMARK.md) is released under CC0 1.0. Other documentation is licensed under [CC BY 4.0](LICENSES/CC-BY-4.0.txt). OpenAI Codex implemented the prototype, wrote its tests and documentation, and verified it using local Python and Docker tools.

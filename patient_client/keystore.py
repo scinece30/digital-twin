@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from time import monotonic, sleep
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -20,7 +21,15 @@ def atomic_write(path, data):
         stream.flush()
         os.fsync(stream.fileno())
     try:
-        temporary.replace(path)
+        deadline = monotonic() + 1
+        while True:
+            try:
+                temporary.replace(path)
+                break
+            except PermissionError as error:
+                if getattr(error, "winerror", None) not in (32, 33) or monotonic() >= deadline:
+                    raise
+                sleep(0.05)
     finally:
         temporary.unlink(missing_ok=True)
 

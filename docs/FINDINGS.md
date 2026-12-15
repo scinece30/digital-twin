@@ -12,3 +12,9 @@ Crash cleanup involves a race between the immediate probe and the supervisor tha
 During verification of the artifact-lineage milestone, the crash probe observed readable plaintext before the supervisor finished removing the workspace. The benchmark recorded the readable copy as a miss, even though cleanup removed the volume. A separate expiry probe was terminated before it could report a read. The benchmark now reports that interruption separately from a completed read probe and still requires a verified expiry receipt.
 
 On the next run, container removal interrupted the crash probe, the workspace volume was removed, and the lease-expiry case verified its cleanup receipt. The run reported six cases as `PREVENTED` and four as `RECORDED`. The two crash outcomes reflect which operation completed first in each run.
+
+## Independent synthetic recovery benchmark
+
+The seed `2026` run of protocol `synthetic-recovery-v1` completed all seven Docker trials with time-matched captures. The oracle recovered a host record labelled `UNREADABLE` in the deliberately retained-key case. It also recovered one plaintext file with no matching app artifact in the managed recovery compartment. The missing-receipt case left the workspace unverifiable. After the approved export, the oracle recovered the recipient’s copy while the workspace and outbox snapshot had no recoverable bytes within the capture.
+
+The app correctly established 13 of 15 named in-scope observations, above the 60% coverage floor. The oracle found no recovery for 9 of 10 erasure targets within the acquisition bounds. The single false-unreadable claim caused exit status `1`. These counts describe the selected synthetic faults and their bounded captures. [Protocol and detection limits](FORENSIC_BENCHMARK.md)
