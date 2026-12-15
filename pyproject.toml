@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+[project]
+name = "health-twin-prototype"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "cryptography", "pydantic>=2,<3", "fastapi", "uvicorn", "httpx", "typer", "docker",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[project.scripts]
+twin = "patient_client.cli:app"
+due = "due.controller:app"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["twincore*", "patient_client*", "services*", "due*", "sim*", "bench*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

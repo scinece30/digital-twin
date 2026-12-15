@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: Apache-2.0
+x-service: &service
+  image: twin-services:prototype
+  pull_policy: never
+services:
+  host:
+    <<: *service
+    build:
+      context: ../..
+      dockerfile: due/docker/services.Dockerfile
+    command: uvicorn services.host.app:create_app --factory --host 0.0.0.0 --port 8001 --no-access-log
+    environment: {TWIN_DB_DIR: /db}
+    ports: ["127.0.0.1:8001:8001"]
+    volumes: ["host-db:/db"]
+  log:
+    <<: *service
+    command: uvicorn services.log.app:create_app --factory --host 0.0.0.0 --port 8002 --no-access-log
+    environment: {TWIN_DB_DIR: /db}
+    ports: ["127.0.0.1:8002:8002"]
+    volumes: ["log-db:/db"]
+  witness:
+    <<: *service
+    command: uvicorn services.witness.app:create_app --factory --host 0.0.0.0 --port 8003 --no-access-log
+    environment:
+      TWIN_DB_DIR: /db
+      TWIN_LOG_URL: "http://log:8002"
+      TWIN_WITNESS_PASSPHRASE: "${TWIN_WITNESS_PASSPHRASE:-}"
+    ports: ["127.0.0.1:8003:8003"]
+    volumes: ["witness-db:/db"]
+  relay:
+    <<: *service
+    command: uvicorn services.relay.app:create_app --factory --host 0.0.0.0 --port 8004 --no-access-log
+    environment: {TWIN_DB_DIR: /db}
+    ports: ["127.0.0.1:8004:8004"]
+    volumes: ["relay-db:/db"]
+volumes:
+  host-db:
+  log-db:
+  witness-db:
+  relay-db:
