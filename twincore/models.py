@@ -14,7 +14,7 @@ Event = Literal[
     "INGEST", "COPY", "GRANT", "LOCK", "KEY_RELEASE", "HEARTBEAT", "EXPORT_REQ",
     "EXPORT_RELEASED", "REPLICA", "DELETE_REQ", "DELETE_RECEIPT", "SHRED", "LEASE",
     "REFUSED_EGRESS", "PLAN_APPROVED", "WORKSPACE_READY", "WORKLOAD_FINISHED",
-    "EXPORT_APPROVED", "EXPORT_AUTHORIZED",
+    "EXPORT_APPROVED", "EXPORT_AUTHORIZED", "ATTESTATION_VERIFIED",
 ]
 
 
@@ -106,12 +106,33 @@ class LockStatement(Signed):
     epk_pub: str
     ik_pub: str
     time: AwareDatetime
+    attestation: Literal["google-confidential-space"] | None = None
+
+    def wire(self):
+        return self.model_dump(mode="json", exclude_none=True)
+
+    def signing_bytes(self):
+        return canonical_json(self.model_dump(mode="json", exclude={"sig"}, exclude_none=True))
 
 
 class Lease(Signed):
     grant_id: Hash
     instance_id: Hash
     not_after: AwareDatetime
+
+
+class AttestationChallenge(Signed):
+    request_id: Hash
+    instance_id: Hash
+    nonce: Hash
+    expires_at: AwareDatetime
+
+
+class AttestationEvidence(Message):
+    request_id: Hash
+    instance_id: Hash
+    nonce: Hash
+    token: str = Field(max_length=32768, min_length=1)
 
 
 class ExportPlan(Signed):

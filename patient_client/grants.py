@@ -6,6 +6,7 @@ from datetime import timedelta
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
 
+from patient_client.attestation import hardware_policy, verify_hardware
 from patient_client.verify import verified_log
 from twincore.crypto import b64, canonical_json, digest, seal_to, unb64, unwrap_key, wrap_key
 from twincore.logchain import key_id, public_key
@@ -75,6 +76,12 @@ def grant(store, api, request_id, lease_window=None):
         return request_id
     if existing:
         message = GrantMessage.model_validate(existing["unsent"])
+        if hardware_policy(store):
+            if not existing.get("attestation_request"):
+                raise ValueError("A simulated grant cannot be retried under hardware policy")
+            request = AccessRequest.model_validate(existing["attestation_request"])
+            lock = LockStatement.model_validate(existing["lock"])
+            existing["attestation_evidence"] = verify_hardware(store, request, lock, api.mail("person"))
         return finish_grant(store, api, request_id, existing, message)
     mail = api.mail("person")
     request = access_request(store, request_id, mail)
@@ -82,9 +89,19 @@ def grant(store, api, request_id, lease_window=None):
                  if item["kind"] == "lock" and item["body"]["instance_id"] == request.instance_id), None)
     if lock is None or not lock.valid(public_key(lock.ik_pub)):
         raise ValueError("Missing or invalid lock statement")
-    measurements = json.loads((store.home / "reference_measurements.json").read_bytes())
-    if store.policy.require_attested_setting and lock.image_digest not in measurements:
-        raise ValueError("Image digest is outside the simulated attestation allowlist")
+    attestation = None
+    if hardware_policy(store):
+        if lock.attestation != "google-confidential-space":
+            raise ValueError("Hardware policy requires a Confidential Space workload")
+        if request_id in store.clear.get("export_plans", {}):
+            raise ValueError("This hardware workload supports analysis-only grants")
+        attestation = verify_hardware(store, request, lock, mail)
+    else:
+        if lock.attestation:
+            raise ValueError("Configure hardware verification on this device before granting access")
+        measurements = json.loads((store.home / "reference_measurements.json").read_bytes())
+        if store.policy.require_attested_setting and lock.image_digest not in measurements:
+            raise ValueError("Image digest is outside the simulated attestation allowlist")
     entries, _ = verified_log(store, api)
     if not any(
         e.type == "LOCK" and e.actor == key_id(public_key(lock.ik_pub)) and e.subject == [lock.instance_id]
@@ -115,6 +132,8 @@ def grant(store, api, request_id, lease_window=None):
         envelope = Envelope.model_validate(api.call("host", "GET", f"/records/{rid}"))
         wrapped[rid] = b64(wrap_key(gk, unwrap_key(store.root, unb64(envelope.wrapped_dk))))
     deadline = now() + timedelta(days=request.duration_days)
+    if attestation:
+        deadline = min(deadline, now() + timedelta(minutes=5))
     lease = send_lease(store, request_id, request.instance_id, deadline, lease_window)
     message = GrantMessage(
         grant_id=request_id, instance_id=request.instance_id,
@@ -127,15 +146,27 @@ def grant(store, api, request_id, lease_window=None):
     }
     if plan:
         state["export_plan"] = plan.wire()
+    if attestation:
+        state["attestation_request"] = request.wire()
+        state["attestation_evidence"] = attestation
     store.save()
     return finish_grant(store, api, request_id, state, message)
 
 
 def finish_grant(store, api, gid, state, message):
+    if message.lease.not_after <= now():
+        raise ValueError("The pending grant has expired. Use a new access request.")
+    if state.get("attestation_evidence"):
+        api.event(store.identity, "ATTESTATION_VERIFIED", [gid, message.instance_id], state["attestation_evidence"])
+        if now().timestamp() >= state["attestation_evidence"]["valid_until"]:
+            raise ValueError("Hardware attestation expired before release")
     for event, payload in (("GRANT", state["records"]), ("KEY_RELEASE", message.wire()), ("LEASE", message.lease.wire())):
         api.event(store.identity, event, [gid, message.instance_id], payload)
+    if state.get("attestation_evidence") and now().timestamp() >= state["attestation_evidence"]["valid_until"]:
+        raise ValueError("Hardware attestation expired before delivery")
     api.send(f"due-{message.instance_id}", "grant", message.wire())
     state.pop("unsent", None)
+    store.clear.get("attestation_challenges", {}).pop(gid, None)
     store.save()
     return gid
 

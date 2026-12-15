@@ -1,9 +1,9 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # Digital Twin
 
-Digital Twin is a research prototype for **patient-controlled access to synthetic health records**. The patient encrypts observations before upload, approves a plan before granting access to an isolated Docker session, and approves the exact result before export. The patient client follows the lineage from source record to released result and checks cleanup evidence against a witnessed audit log.
+Digital Twin is a research prototype for **patient-controlled access to synthetic health records**. The patient encrypts observations before upload and grants time-limited access. The patient client tracks artifact lineage and verifies cleanup against a witnessed audit log. The local Docker demo shows how prior plan approval and approval of the exact result govern export.
 
-> **Scope:** Local research with synthetic data only. Attestation is simulated and the service APIs are unauthenticated.
+> **Scope** Use synthetic data only. The local Docker demo uses simulated attestation. The separate hardware path uses Google Confidential Space on Intel TDX. The prototype service APIs require access-controlled deployment infrastructure for remote use.
 
 ## Run the demo
 
@@ -18,7 +18,30 @@ These commands also work in PowerShell. The demo builds its images, uses loopbac
 
 The demo generates six observations, verifies that the locked analysis container has only a loopback interface, and releases a summary CSV after two patient approvals. It checks that the export descends from the result snapshot and the granted workspace records. After teardown and witnessed cleanup, it verifies that the managed workspace and snapshot are unreadable while the disclosure remains recorded. It then shreds one host record and confirms that tampering with the audit log makes current readability assessments unverifiable.
 
+## Hardware attestation and phone-side verification
+
+The hardware path runs a fixed workload in Google Confidential Space on Intel TDX. The patient runs `twin` in a phone terminal with Python 3.12 or later and the project dependencies. The encrypted keystore, pinned policy, challenge generation, and key-release decision stay on the phone.
+
+1. Prepare access-controlled HTTPS endpoints for the host, log, relay, and witness. Configure those endpoints on the phone, run `uv run twin init`, and ingest synthetic observations. Keep the person key ID printed by `twin init` so you can look up its public key for the workload.
+2. Build the image with `docker build -f due/docker/confidential.Dockerfile -t YOUR_IMAGE .` and publish it to a registry you administer. Deploy the reviewed **registry manifest digest** on Intel TDX with the production launcher. Set `DUE_IMAGE`, `DUE_PERSON`, and the workload’s HTTPS service endpoints as described in the deployment guide. [Hardware and phone setup](docs/HARDWARE_ATTESTATION.md)
+3. Pin the deployment and request evidence from the phone:
+
+   ```sh
+   uv run twin configure-hardware 'sha256:REVIEWED_DIGEST' 'PROJECT_NUMBER' 'SERVICE_ACCOUNT_EMAIL'
+   uv run twin requests
+   uv run twin challenge 'REQUEST_ID'
+   uv run twin grant 'REQUEST_ID'
+   ```
+
+   Run `grant` once the workload’s reply reaches the relay. Issue a new challenge if the previous one expires.
+
+The phone verifies the Google signature, freshness, trusted image and deployment, and the binding to the session’s public keys before wrapping and releasing grant keys. With hardware policy enabled, simulated evidence is rejected. The hardware image currently supports key release, decryption, and cleanup with an analysis-only grant bounded to five minutes. [Verification policy and workload limits](docs/HARDWARE_ATTESTATION.md#release-checks)
+
+Local tests cover signed token fixtures and rejection of invalid or simulated evidence. The confidential image builds and refuses to start without the launcher socket. A live Intel TDX deployment and phone are still required to verify hardware-backed release end to end.
+
 ## How it works
+
+The diagram shows the simulated Docker workflow, including its export gate.
 
 ```mermaid
 flowchart LR
@@ -66,7 +89,7 @@ uv run --locked python -m bench.forensics.run --seed 2026 --report forensic-repo
 
 The oracle matches captured synthetic plaintext and attempts authenticated recovery from ciphertext before its results are compared with the app's claims. The full suite includes a retained-key fault, and a detected false-unreadable claim returns exit status `1`. Use `--controls-only` to validate the oracle without Docker. [Forensic benchmark protocol](docs/FORENSIC_BENCHMARK.md)
 
-## Operate the prototype manually
+## Operate the simulated Docker workflow manually
 
 1. Set `TWIN_WITNESS_PASSPHRASE` in your shell before starting the stack. Use the same value on future starts to reopen the witness’s encrypted signing key.
 
@@ -122,8 +145,8 @@ The oracle matches captured synthetic plaintext and attempts authenticated recov
 
 | Path | Contents |
 | --- | --- |
-| [`patient_client/`](patient_client/) | Patient CLI, encrypted keystore, approvals, and receipt verification |
-| [`due/`](due/) | Docker controller, isolated analysis, and export gate |
+| [`patient_client/`](patient_client/) | Patient CLI, encrypted keystore, approvals, and attestation and receipt verification |
+| [`due/`](due/) | Docker controller, export gate, and measured Confidential Space workload |
 | [`services/`](services/) | Ciphertext host, audit log, witness, and relay |
 | [`twincore/`](twincore/) | Shared protocol models and cryptography |
 | [`sim/`](sim/), [`bench/`](bench/), [`tests/`](tests/) | Demo, benchmark, and test suite |

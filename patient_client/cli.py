@@ -10,7 +10,8 @@ import typer
 from cryptography.exceptions import InvalidTag
 
 from patient_client.artifacts import assess_artifacts
-from patient_client.grants import approve_plan as approve_export_plan, decide_export, grant as grant_request
+from patient_client.attestation import HardwarePolicy, issue_challenge
+from patient_client.grants import access_request, approve_plan as approve_export_plan, decide_export, grant as grant_request
 from patient_client.ingest import ingest as ingest_records, observation_records, shred as shred_record
 from patient_client.keystore import Keystore, atomic_write
 from patient_client.status import copy_status
@@ -85,6 +86,28 @@ def approve_plan(
 
 
 @app.command()
+def configure_hardware(image_digest: str, project_number: str, service_account: str):
+    """Pin the reviewed Confidential Space deployment in the device keystore."""
+    with client() as (store, _):
+        policy = HardwarePolicy(
+            image_digest=image_digest.removeprefix("sha256:"), project_number=project_number,
+            service_account=service_account,
+        )
+        store.clear["hardware_policy"] = policy.wire()
+        store.clear.pop("attestation_challenges", None)
+        store.save()
+
+
+@app.command()
+def challenge(request_id: str):
+    """Send a fresh device-signed challenge to the workload."""
+    with client() as (store, api):
+        request = access_request(store, request_id, api.mail("person"))
+        issue_challenge(store, api, request)
+        typer.echo("Hardware challenge sent")
+
+
+@app.command()
 def grant(request_id: str):
     with client() as (store, api):
         typer.echo(grant_request(store, api, request_id))
@@ -94,6 +117,8 @@ def grant(request_id: str):
 def renew(grant: str = typer.Option(...), days: int = typer.Option(7, min=1)):
     with client() as (store, api):
         state = store.clear["grants"][grant]
+        if state.get("attestation_request"):
+            raise ValueError("Hardware grants require a new attested session after expiry")
         old = Lease.model_validate(state["lease"])
         if state.get("deleting") or old.not_after <= now():
             raise ValueError("No renewable lease")

@@ -106,7 +106,8 @@ def assess_artifacts(store, api):
         ), None)
         workspaces = [artifact_id("workspace", gid, rid) for rid in sorted(grant["records"])]
         for rid, workspace in zip(sorted(grant["records"]), workspaces):
-            remember(workspace, "workspace_record", instance, [rid], [artifact_id("grant-key", gid)], grant_id=gid)
+            known = remember(workspace, "workspace_record", instance, [rid], [artifact_id("grant-key", gid)], grant_id=gid)
+            known["attestation"] = lock.get("attestation", "simulated")
             if cleanup:
                 observe(workspace, "UNREADABLE", "Witnessed receipt covers the managed session workspace", cleanup)
             elif (
@@ -159,10 +160,11 @@ def assess_artifacts(store, api):
         artifacts.append({**metadata, "status": state, "reason": reason, "evidence": references})
     return {
         "assessed_at": assessed_at.isoformat(),
-        "scope": "Patient-managed host envelopes and managed Docker session artifacts",
+        "scope": "Patient-managed host envelopes and managed session artifacts",
         "trust_assumptions": [
-            "Trusted patient client, pinned witness, Docker engine, and session controller",
-            "Simulated attestation and no assessment of inaccessible backups or unobserved copies",
+            "Trusted patient client and pinned witness",
+            "Simulated sessions trust the Docker engine and controller. Hardware sessions trust Google attestation and the pinned workload.",
+            "Inaccessible backups and unobserved copies fall outside the assessment scope",
         ],
         "checkpoint": checkpoint,
         "verification_issue": issue,

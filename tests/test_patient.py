@@ -11,6 +11,7 @@ from due.core import gate as gate_module
 from due.core.app import Session
 from due.core.gate import Gate
 from patient_client.artifacts import assess_artifacts
+from patient_client.attestation import HardwarePolicy
 from patient_client.grants import approve_plan, decide_export, grant
 from patient_client.ingest import ingest, shred
 from patient_client.keystore import Keystore, atomic_write
@@ -104,6 +105,13 @@ def test_grant_gate_and_witnessed_cleanup(system, tmp_path, monkeypatch):
     gate = Gate(api, outbox, export)
     session = Session(api, request, image, digest(b"packages"), store.identity.public_key(), work=work, gate=gate)
     session.tick()
+    store.clear["hardware_policy"] = HardwarePolicy(
+        image_digest=image, project_number="123", service_account="workload@example.test",
+    ).wire()
+    with pytest.raises(ValueError, match="requires a Confidential Space workload"):
+        grant(store, api, request.request_id)
+    assert not any(e["type"] == "KEY_RELEASE" for e in api.call("log", "GET", "/entries"))
+    store.clear.pop("hardware_policy")
     workload = digest(b"approved script")
     approve_plan(store, api, request.request_id, workload, "result.csv", "person", 1024)
     gid = grant(store, api, request.request_id)
